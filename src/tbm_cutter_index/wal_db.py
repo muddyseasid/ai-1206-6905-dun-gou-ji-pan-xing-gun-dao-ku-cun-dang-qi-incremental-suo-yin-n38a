@@ -138,6 +138,72 @@ class WalEpochStore:
                     payload_json TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS transfer_orders (
+                    order_id TEXT PRIMARY KEY,
+                    batch_id TEXT NOT NULL,
+                    shift_code TEXT NOT NULL DEFAULT '',
+                    cutter_type TEXT NOT NULL,
+                    payload_digest TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    required_qty INTEGER NOT NULL CHECK (required_qty >= 1),
+                    slot_start INTEGER NOT NULL,
+                    slot_end INTEGER NOT NULL CHECK (slot_end > slot_start),
+                    latest_pickup_at INTEGER NOT NULL,
+                    priority INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    first_seen_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS cutter_reservations (
+                    reservation_id TEXT PRIMARY KEY,
+                    order_id TEXT NOT NULL REFERENCES transfer_orders(order_id),
+                    cutter_id TEXT NOT NULL,
+                    batch_id TEXT NOT NULL,
+                    slot_start INTEGER NOT NULL,
+                    slot_end INTEGER NOT NULL CHECK (slot_end > slot_start),
+                    latest_pickup_at INTEGER NOT NULL,
+                    life_decision TEXT NOT NULL,
+                    life_reason_code TEXT NOT NULL DEFAULT '',
+                    fusion_score REAL NOT NULL DEFAULT 0.0,
+                    allocation_rank INTEGER NOT NULL CHECK (allocation_rank >= 1),
+                    status TEXT NOT NULL DEFAULT 'RESERVED',
+                    arbitration_reason TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_cutter_reservations_cutter_status
+                    ON cutter_reservations(cutter_id, status);
+                CREATE INDEX IF NOT EXISTS idx_cutter_reservations_order
+                    ON cutter_reservations(order_id);
+                CREATE TRIGGER IF NOT EXISTS trg_cutter_reservation_overlap_insert
+                BEFORE INSERT ON cutter_reservations
+                FOR EACH ROW
+                WHEN NEW.status = 'RESERVED'
+                     AND EXISTS (
+                         SELECT 1 FROM cutter_reservations r
+                         WHERE r.cutter_id = NEW.cutter_id
+                           AND r.status = 'RESERVED'
+                           AND r.reservation_id <> NEW.reservation_id
+                           AND NEW.slot_start < r.slot_end
+                           AND r.slot_start < NEW.slot_end
+                     )
+                BEGIN
+                    SELECT RAISE(ABORT, 'RESERVATION_SLOT_OVERLAP');
+                END;
+                CREATE TRIGGER IF NOT EXISTS trg_cutter_reservation_overlap_update
+                BEFORE UPDATE OF cutter_id, slot_start, slot_end, status ON cutter_reservations
+                FOR EACH ROW
+                WHEN NEW.status = 'RESERVED'
+                     AND EXISTS (
+                         SELECT 1 FROM cutter_reservations r
+                         WHERE r.cutter_id = NEW.cutter_id
+                           AND r.status = 'RESERVED'
+                           AND r.reservation_id <> NEW.reservation_id
+                           AND NEW.slot_start < r.slot_end
+                           AND r.slot_start < NEW.slot_end
+                     )
+                BEGIN
+                    SELECT RAISE(ABORT, 'RESERVATION_SLOT_OVERLAP');
+                END;
                 """
             )
         finally:
@@ -423,3 +489,51 @@ class WalEpochStore:
                 d["payload"] = json.loads(d.pop("payload_json"))
                 out.append(d)
             return out
+
+    # -- Transfer work orders and cutter pre-reservations -------------------
+
+    def get_transfer_order(self, order_id: str) -> dict[str, Any] | None:
+        with self.read_conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM transfer_orders WHERE order_id = ?",
+                (str(order_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            data = dict(row)
+            data["payload"] = json.loads(data.pop("payload_json"))
+            return data
+
+    def list_transfer_orders(self, limit: int = 200) -> list[dict[str, Any]]:
+        with self.read_conn() as conn:
+            rows = conn.execute(
+                "SELECT order_id, batch_id, shift_code, cutter_type, payload_digest, "
+                "required_qty, slot_start, slot_end, latest_pickup_at, priority, created_at, first_seen_at "
+                "FROM transfer_orders ORDER BY first_seen_at ASC, order_id ASC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_reservations_for_order(self, order_id: str) -> list[dict[str, Any]]:
+        with self.read_conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM cutter_reservations WHERE order_id = ? "
+                "ORDER BY allocation_rank ASC, cutter_id ASC",
+                (str(order_id),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_active_cutter_reservations(self) -> list[dict[str, Any]]:
+        with self.read_conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM cutter_reservations WHERE status = 'RESERVED' "
+                "ORDER BY cutter_id ASC, slot_start ASC, order_id ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def count_active_reservations(self) -> int:
+        with self.read_conn() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM cutter_reservations WHERE status = 'RESERVED'"
+            ).fetchone()
+            return int(row["n"]) if row is not None else 0

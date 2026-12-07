@@ -1,0 +1,117 @@
+{
+  "batch_id": "TRANSFER-BATCH-20241208-SHIFT-ARBITRATION",
+  "as_of": 1733615400,
+  "strategy": "SCARCITY_URGENCY",
+  "description": "2024-12-08 07:50 (UTC+8) 调拨批次：早班 WO-EARLY-0800 距 08:00 开工仅剩 10 分钟，其最优刀为 0042-F04；中班 WO-MID-1400 档期 [14:00,22:00) 与早班 [08:00,16:00) 在 [14:00,16:00) 相撞，且 G08/G07/F03 的 16:00-22:00 检修锁只拦截中班档期（与早班档期在 16:00 半开边界相接），其余候选又被寿命评分判拒/待复检，故 F04 是中班唯一可用刀。默认 SCARCITY_URGENCY 策略把 F04 判给不可替代的中班，早班改配次优可用刀 0042-G08。",
+  "aborts": [
+    {
+      "cutter_id": "0042-G08",
+      "fault_code": "EDGE_SPALL",
+      "lock_start": 1733644800,
+      "lock_end": 1733666400,
+      "severity": "HIGH",
+      "inspector": "SCHED-DEMO",
+      "note": "边缘崩刃检修窗 12-08 16:00-22:00，半开边界与早班 16:00 结束相接"
+    },
+    {
+      "cutter_id": "0042-G07",
+      "fault_code": "RING_SPALL",
+      "lock_start": 1733644800,
+      "lock_end": 1733666400,
+      "severity": "HIGH",
+      "inspector": "SCHED-DEMO",
+      "note": "刀圈偏磨检修窗 12-08 16:00-22:00"
+    },
+    {
+      "cutter_id": "0042-F03",
+      "fault_code": "BEARING_PRECHECK",
+      "lock_start": 1733644800,
+      "lock_end": 1733666400,
+      "severity": "MEDIUM",
+      "inspector": "SCHED-DEMO",
+      "note": "轴承预检窗 12-08 16:00-22:00"
+    }
+  ],
+  "orders": [
+    {
+      "order_id": "WO-EARLY-0800",
+      "shift_code": "EARLY_SHIFT",
+      "cutter_type": "face_single",
+      "text": "granite hard rock face single disc cutter high quartz low wear",
+      "target_ucs_mpa": 215.0,
+      "target_quartz_pct": 0.48,
+      "target_cai": 4.0,
+      "target_track_radius_mm": 1820.0,
+      "target_blade_width_mm": 22.0,
+      "slot_start": 1733616000,
+      "slot_end": 1733644800,
+      "required_qty": 1,
+      "latest_pickup_at": 1733616000,
+      "priority": 0
+    },
+    {
+      "order_id": "WO-MID-1400",
+      "shift_code": "MID_SHIFT",
+      "cutter_type": "face_single",
+      "text": "granite hard rock face single disc cutter high quartz low wear",
+      "target_ucs_mpa": 215.0,
+      "target_quartz_pct": 0.48,
+      "target_cai": 4.0,
+      "target_track_radius_mm": 1820.0,
+      "target_blade_width_mm": 22.0,
+      "slot_start": 1733637600,
+      "slot_end": 1733666400,
+      "required_qty": 1,
+      "latest_pickup_at": 1733637600,
+      "priority": 0
+    },
+    {
+      "order_id": "WO-NIGHT-2000",
+      "shift_code": "NIGHT_SHIFT",
+      "cutter_type": "gage_cutter",
+      "text": "sandstone granite gage cutter outer rim heavy duty",
+      "target_ucs_mpa": 172.0,
+      "target_quartz_pct": 0.51,
+      "target_cai": 4.1,
+      "target_track_radius_mm": 3150.0,
+      "target_blade_width_mm": 25.4,
+      "slot_start": 1733659200,
+      "slot_end": 1733738400,
+      "required_qty": 2,
+      "latest_pickup_at": 1733659200,
+      "priority": 0
+    },
+    {
+      "order_id": "WO-COMPOSITE-1100",
+      "shift_code": "DAY_SHIFT",
+      "cutter_type": "center_twin",
+      "text": "composite fault zone center twin mudstone soft rock",
+      "target_ucs_mpa": 100.0,
+      "target_quartz_pct": 0.30,
+      "target_cai": 2.5,
+      "target_track_radius_mm": 240.0,
+      "target_blade_width_mm": 19.0,
+      "slot_start": 1733626800,
+      "slot_end": 1733641200,
+      "required_qty": 5,
+      "latest_pickup_at": 1733626200,
+      "priority": 0
+    },
+    {
+      "order_id": "WO-OOD-BASALT-1130",
+      "shift_code": "SPECIAL_SHIFT",
+      "cutter_type": "face_single",
+      "text": "ultra hard basalt 460mpa 44mm experimental laser cutter",
+      "target_ucs_mpa": 460.0,
+      "target_quartz_pct": 0.98,
+      "target_cai": 8.5,
+      "target_track_radius_mm": 5900.0,
+      "target_blade_width_mm": 44.0,
+      "slot_start": 1733628600,
+      "slot_end": 1733641200,
+      "required_qty": 2,
+      "latest_pickup_at": 1733628000,
+      "priority": 0
+    }
+  ]
+}

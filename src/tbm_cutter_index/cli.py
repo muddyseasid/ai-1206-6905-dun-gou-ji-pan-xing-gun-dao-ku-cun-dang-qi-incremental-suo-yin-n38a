@@ -56,6 +56,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_search = sub.add_parser("search", help="Run multi-way RRF search against active epoch")
     p_search.add_argument("--query-json", required=True, help="Path to query JSON file")
 
+    p_reserve = sub.add_parser(
+        "reserve",
+        help="Batch reserve cutters for transfer work orders from a JSON request file",
+    )
+    p_reserve.add_argument(
+        "--input",
+        required=True,
+        help="Path to transfer reservation JSON ({batch_id, as_of, strategy, orders:[...]})",
+    )
+
+    p_tdemo = sub.add_parser(
+        "transfer-demo",
+        help="Run the end-to-end transfer order arbitration drill from sample_data",
+    )
+    p_tdemo.add_argument("--data-dir", default="sample_data", help="Directory containing sample JSON files")
+
     p_eval = sub.add_parser("eval", help="Compute offline Recall/MRR/NDCG metrics from JSON")
     p_eval.add_argument("--input", required=True, help="Path to evaluation input JSON")
 
@@ -118,6 +134,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         match_resp, scored = coord.search_and_score(query)
         res = {"retrieval": match_resp.to_dict(), "life_scores": [s.to_dict() for s in scored]}
+    elif args.command == "reserve":
+        raw = json.loads(Path(args.input).read_text(encoding="utf-8"))
+        orders = raw.get("orders", raw if isinstance(raw, list) else [])
+        result = coord.reserve_transfer_batch(
+            orders=orders,
+            batch_id=raw.get("batch_id"),
+            as_of=raw.get("as_of"),
+            strategy=raw.get("strategy"),
+        )
+        res = result.to_dict()
+    elif args.command == "transfer-demo":
+        res = coord.run_transfer_demo(args.data_dir)
     elif args.command == "eval":
         raw = json.loads(Path(args.input).read_text(encoding="utf-8"))
         inputs = [

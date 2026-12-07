@@ -33,5 +33,10 @@
     "SEAL_OIL_LEAK",
     "HUB_CRACK",
     "BEARING_SEIZE"
-  ]
+  ],
+  "reservation": {
+    "arbitration_strategy": "SCARCITY_URGENCY",
+    "recall_top_k": 500,
+    "comment": "SCARCITY_URGENCY protects sole-source orders first and breaks ties by pickup urgency; URGENCY_FIRST and FIFO are alternatives"
+  }
 }

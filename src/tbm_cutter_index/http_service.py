@@ -5,10 +5,15 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from tbm_cutter_index.coordinator import CutterIndexCoordinator
 from tbm_cutter_index.cutter_hit_metrics.contracts import QueryEvalInput
+from tbm_cutter_index.cutter_transfer_reservation.contracts import (
+    OrderPayloadConflictError,
+    ReservationSlotConflictError,
+    TransferOrderValidationError,
+)
 from tbm_cutter_index.cutter_window_match.contracts import CutterQuery
 from tbm_cutter_index.ring_life_scorer.contracts import LifeScoreInput
 from tbm_cutter_index.tbm_index_journal.service import JournalExportError
@@ -25,6 +30,9 @@ ROUTE_MANIFEST: list[dict[str, str]] = [
     {"method": "POST", "path": "/api/tombstone/abort", "summary": "Record spall/seal-leak abort tombstone"},
     {"method": "POST", "path": "/api/search/cutters", "summary": "Multi-way RRF retrieval with half-open window filter"},
     {"method": "POST", "path": "/api/score/ring-life", "summary": "Calibrated batch-invariant ring life & OOD scorer"},
+    {"method": "POST", "path": "/api/transfer/reserve", "summary": "Batch transfer work orders -> reserved cutter IDs and shortage"},
+    {"method": "GET", "path": "/api/transfer/orders", "summary": "Fetch a transfer order and its pre-reserved cutters (order_id query)"},
+    {"method": "GET", "path": "/api/transfer/reservations", "summary": "List all active cutter pre-reservations"},
     {"method": "POST", "path": "/api/eval/metrics", "summary": "Zero-division-safe retrieval hit metrics"},
     {"method": "GET", "path": "/api/journal/entries", "summary": "List hash-chained audit journal entries"},
     {"method": "POST", "path": "/api/journal/export", "summary": "Atomically export journal JSON snapshot"},
@@ -44,7 +52,9 @@ class CutterHttpRouter:
         payload: dict[str, Any] | None = None,
     ) -> tuple[int, dict[str, Any]]:
         verb = method.upper().strip()
-        path = urlparse(raw_path).path
+        parsed_url = urlparse(raw_path)
+        path = parsed_url.path
+        query_params = parse_qs(parsed_url.query)
         body = payload or {}
 
         try:
@@ -132,6 +142,42 @@ class CutterHttpRouter:
                     "retrieval": match_resp.to_dict(),
                     "life_scores": [s.to_dict() for s in scored],
                 }
+            if verb == "POST" and path in (
+                "/api/transfer/reserve",
+                "/api/transfer/orders/reserve",
+                "/api/transfer/batch",
+                "/api/transfer-orders/reserve",
+                "/api/transfer_orders/reserve",
+                "/api/reservations/batch",
+                "/api/reservations",
+            ):
+                raw_orders = body.get("orders")
+                if raw_orders is None:
+                    raw_orders = body.get("work_orders", body.get("items", []))
+                if not isinstance(raw_orders, list) or not raw_orders:
+                    raise TransferOrderValidationError("Request body must contain a non-empty 'orders' list")
+                as_of_value = body.get("as_of")
+                if as_of_value is None:
+                    as_of_value = body.get("asOf")
+                result = self.coordinator.reserve_transfer_batch(
+                    orders=raw_orders,
+                    batch_id=body.get("batch_id") or body.get("batchId"),
+                    as_of=as_of_value,
+                    strategy=body.get("strategy") or body.get("arbitration_strategy"),
+                )
+                return 200, result.to_dict()
+            if verb == "GET" and path == "/api/transfer/orders":
+                order_id = (query_params.get("order_id", [""])[0] or "").strip()
+                if not order_id:
+                    return 400, {"error": "INVALID_REQUEST", "message": "Query parameter order_id is required"}
+                detail = self.coordinator.get_transfer_order_detail(order_id)
+                if detail is None:
+                    return 404, {"error": "ORDER_NOT_FOUND", "message": f"No transfer order {order_id!r}"}
+                return 200, detail
+            if verb == "GET" and path == "/api/transfer/reservations":
+                return 200, {
+                    "active_reservations": self.coordinator.list_active_transfer_reservations(),
+                }
             if verb == "POST" and path == "/api/score/ring-life":
                 raw_items = body.get("items", [])
                 masks = body.get("valid_mask")
@@ -174,6 +220,10 @@ class CutterHttpRouter:
             return 404, {"error": "NOT_FOUND", "message": f"No route for {verb} {path}"}
         except StaleGenerationError as exc:
             return 409, {"error": "STALE_GENERATION_CONFLICT", "message": str(exc)}
+        except OrderPayloadConflictError as exc:
+            return 409, {"error": "ORDER_PAYLOAD_CONFLICT", "message": str(exc)}
+        except ReservationSlotConflictError as exc:
+            return 409, {"error": "RESERVATION_SLOT_CONFLICT", "message": str(exc)}
         except (KeyError, ValueError, TypeError) as exc:
             return 400, {"error": "INVALID_REQUEST", "message": str(exc)}
         except (JournalExportError, RuntimeError) as exc:

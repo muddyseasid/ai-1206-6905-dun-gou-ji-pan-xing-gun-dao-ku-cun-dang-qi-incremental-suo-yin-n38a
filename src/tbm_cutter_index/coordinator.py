@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,14 @@ from tbm_cutter_index.cutter_epoch_switch.contracts import EpochSwitchOutcome
 from tbm_cutter_index.cutter_epoch_switch.service import CutterEpochSwitchService
 from tbm_cutter_index.cutter_hit_metrics.contracts import BatchEvalSummary, QueryEvalInput
 from tbm_cutter_index.cutter_hit_metrics.service import CutterHitMetricsService
+from tbm_cutter_index.cutter_transfer_reservation.contracts import (
+    OrderCandidate,
+    OrderCandidatePlan,
+    TransferBatchResult,
+    TransferOrder,
+    TransferOrderValidationError,
+)
+from tbm_cutter_index.cutter_transfer_reservation.service import CutterTransferReservationService
 from tbm_cutter_index.cutter_window_match.contracts import CutterQuery, WindowMatchResponse
 from tbm_cutter_index.cutter_window_match.service import CutterWindowMatchService
 from tbm_cutter_index.ring_life_scorer.contracts import LifeScoreInput, LifeScoreOutput
@@ -45,6 +54,10 @@ def load_policy_file(policy_path: str | Path | None = None) -> dict[str, Any]:
         },
         "limits": {},
         "safety_pinned_faults": ["SEAL_OIL_LEAK", "HUB_CRACK", "BEARING_SEIZE"],
+        "reservation": {
+            "arbitration_strategy": "SCARCITY_URGENCY",
+            "recall_top_k": 500,
+        },
     }
 
 
@@ -78,6 +91,7 @@ class CutterIndexCoordinator:
             tombstone_service=self.tombstone_service,
         )
         self.metrics_service = CutterHitMetricsService()
+        self.reservation_service = CutterTransferReservationService(store=self.store, policy=self.policy)
 
     def clean_intake(self, events: list[dict[str, Any]], batch_id: str = "BATCH-001", persist_idempotency: bool = True) -> IntakeBatchSummary:
         ext_store = self.store if persist_idempotency else None
@@ -189,6 +203,223 @@ class CutterIndexCoordinator:
         else:
             scored_outputs = []
         return match_resp, scored_outputs
+
+    # ------------------------------------------------------------------
+    # Batch transfer work-order pre-reservation (调拨工单批量预占)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _default_order_text(order: TransferOrder) -> str:
+        return (
+            f"{order.cutter_type} disc cutter strata fit "
+            f"ucs_{int(round(order.target_ucs_mpa))}mpa "
+            f"quartz_{order.target_quartz_pct:.2f} "
+            f"cai_{order.target_cai:.1f} "
+            f"track_radius_{int(round(order.target_track_radius_mm))}mm "
+            f"blade_width_{int(round(order.target_blade_width_mm))}mm"
+        )
+
+    def reserve_transfer_batch(
+        self,
+        orders: list[dict[str, Any] | TransferOrder],
+        batch_id: str | None = None,
+        as_of: int | None = None,
+        strategy: str | None = None,
+        record_journal: bool = True,
+    ) -> TransferBatchResult:
+        """Recall+score every transfer order and atomically pre-reserve cutters.
+
+        Each order is run through the existing RRF window retrieval and the
+        calibrated ring-life scorer; only ``ACCEPT_FIT`` cutters are eligible.
+        The reservation service then performs scarcity-aware batch arbitration
+        inside one SQLite write transaction so overlapping slots never double
+        book a cutter and retries of the same ``order_id`` replay verbatim.
+        """
+        if not orders:
+            raise TransferOrderValidationError("orders must contain at least one transfer work order")
+
+        parsed_orders: list[TransferOrder] = []
+        seen_order_ids: set[str] = set()
+        for raw_order in orders:
+            order = raw_order if isinstance(raw_order, TransferOrder) else TransferOrder.from_dict(raw_order)
+            if order.order_id in seen_order_ids:
+                raise TransferOrderValidationError(f"Duplicate order_id within the same batch: {order.order_id}")
+            seen_order_ids.add(order.order_id)
+            parsed_orders.append(order)
+
+        effective_batch_id = batch_id or f"TR-BATCH-{uuid.uuid4().hex[:12].upper()}"
+        effective_as_of = int(time.time()) if as_of is None else int(as_of)
+
+        pointer = self.epoch_service.current_pointer()
+        snap = self.epoch_service.load_epoch_snapshot(pointer.active_epoch)
+        active_snap, _ = self.index_service.get_postings_for_epoch(
+            snap, expected_epoch_id=pointer.active_epoch, expected_config_hash=pointer.config_hash
+        )
+
+        plans: list[OrderCandidatePlan] = []
+        for order in parsed_orders:
+            query = CutterQuery(
+                query_id=f"reserve:{order.order_id}",
+                text=order.text or self._default_order_text(order),
+                target_cutter_type=order.cutter_type,
+                target_ucs_mpa=order.target_ucs_mpa,
+                target_quartz_pct=order.target_quartz_pct,
+                target_cai=order.target_cai,
+                target_track_radius_mm=order.target_track_radius_mm,
+                target_blade_width_mm=order.target_blade_width_mm,
+                req_start=order.slot_start,
+                req_end=order.slot_end,
+                # Reservation must see the whole feasible set (not just the
+                # default top-5) so scarcity arbitration and shortage counts are
+                # complete; the in-memory segment is small and offline.
+                top_k=int(order.recall_top_k or max(active_snap.doc_count, self.reservation_service.recall_top_k)),
+            )
+            match_resp = self.match_service.search(
+                query=query,
+                snapshot=active_snap,
+                tombstone_service=self.tombstone_service,
+                active_config_hash=pointer.config_hash,
+            )
+            score_inputs = [
+                LifeScoreInput(
+                    sample_id=f"{query.query_id}:{cand.cutter_id}",
+                    cutter_id=cand.cutter_id,
+                    target_ucs_mpa=query.target_ucs_mpa,
+                    target_quartz_pct=query.target_quartz_pct,
+                    target_cai=query.target_cai,
+                    wear_ratio=cand.wear_mm / 45.0,
+                    track_radius_mm=cand.track_radius_mm,
+                    blade_width_mm=cand.blade_width_mm,
+                    cutter_ucs_mpa=cand.ucs_mpa,
+                    rrf_score=cand.rrf_score,
+                )
+                for cand in match_resp.candidates
+            ]
+            scored_outputs = (
+                self.scorer_service.score_batch(score_inputs).outputs if score_inputs else []
+            )
+            candidates = tuple(
+                OrderCandidate(
+                    cutter_id=cand.cutter_id,
+                    fusion_score=float(cand.final_fusion_score),
+                    rrf_score=float(cand.rrf_score),
+                    life_decision=score.decision,
+                    life_reason_code=score.reason_code,
+                    confidence=float(score.confidence),
+                    cutter_type=cand.cutter_type,
+                    wear_mm=float(cand.wear_mm),
+                )
+                for cand, score in zip(match_resp.candidates, scored_outputs)
+            )
+            plans.append(
+                OrderCandidatePlan(
+                    order=order,
+                    candidates=candidates,
+                    epoch_id=pointer.active_epoch,
+                    config_hash=pointer.config_hash,
+                    window_filtered_reasons=dict(match_resp.filtered_out_reasons),
+                )
+            )
+
+        result = self.reservation_service.reserve_batch(
+            plans,
+            batch_id=effective_batch_id,
+            as_of=effective_as_of,
+            strategy=strategy,
+            epoch_id=pointer.active_epoch,
+            config_hash=pointer.config_hash,
+        )
+
+        if record_journal:
+            self.journal_service.record_event(
+                tx_id=f"tx-{uuid.uuid4().hex[:12]}",
+                action="TRANSFER_RESERVATION_BATCH",
+                epoch_id=pointer.active_epoch,
+                previous_epoch=pointer.active_epoch,
+                generation=pointer.generation,
+                config_hash=pointer.config_hash,
+                reason_code=result.strategy,
+                payload={
+                    "batch_id": result.batch_id,
+                    "as_of": result.as_of,
+                    "strategy": result.strategy,
+                    "summary": result.summary(),
+                    "orders": [
+                        {
+                            "order_id": r.order_id,
+                            "shift_code": r.shift_code,
+                            "reserved_cutter_ids": r.reserved_cutter_ids,
+                            "required_qty": r.required_qty,
+                            "shortage_qty": r.shortage_qty,
+                            "fulfillment_status": r.fulfillment_status,
+                            "replayed": r.replayed,
+                        }
+                        for r in result.results
+                    ],
+                    "contests": result.contests,
+                },
+            )
+        return result
+
+    def get_transfer_order_detail(self, order_id: str) -> dict[str, Any] | None:
+        order = self.store.get_transfer_order(order_id)
+        if order is None:
+            return None
+        return {
+            "order": order,
+            "reservations": self.store.list_reservations_for_order(order_id),
+        }
+
+    def list_active_transfer_reservations(self) -> list[dict[str, Any]]:
+        return self.store.list_active_cutter_reservations()
+
+    def run_transfer_demo(self, data_dir: str | Path) -> dict[str, Any]:
+        """End-to-end transfer reservation drill from ``transfer_orders.json``.
+
+        Stages the sample cutter index, optionally records scenario abort
+        tombstones from the same file's ``aborts`` setup section, then runs the
+        batch reservation arbitration that demonstrates the contested-slot
+        policy (early shift urgency vs. the other shift's sole usable cutter).
+        """
+        base = Path(data_dir)
+        deltas_raw = json.loads((base / "cutter_wear_deltas.json").read_text(encoding="utf-8"))
+        transfer_raw = json.loads((base / "transfer_orders.json").read_text(encoding="utf-8"))
+
+        intake_summary = self.clean_intake(deltas_raw["events"], batch_id="TRANSFER-DEMO-INTAKE")
+        self.stage_from_deltas(intake_summary.accepted, epoch_id="epoch-0001", merge_with_active=False)
+        gen0 = self.epoch_service.current_pointer().generation
+        self.publish_epoch("epoch-0001", expected_generation=gen0, reason="TRANSFER_DEMO_PUBLISH")
+
+        abort_records: list[dict[str, Any]] = []
+        for item in transfer_raw.get("aborts", []):
+            entry = self.record_spall_abort(
+                cutter_id=str(item["cutter_id"]),
+                fault_code=str(item["fault_code"]),
+                lock_start=int(item["lock_start"]),
+                lock_end=int(item["lock_end"]),
+                severity=str(item.get("severity", "HIGH")),
+                inspector=str(item.get("inspector", "TRANSFER_DEMO")),
+                note=str(item.get("note", "")),
+            )
+            abort_records.append(entry.to_dict())
+
+        result = self.reserve_transfer_batch(
+            orders=transfer_raw["orders"],
+            batch_id=str(transfer_raw.get("batch_id", "TRANSFER-DEMO-BATCH")),
+            as_of=transfer_raw.get("as_of"),
+            strategy=transfer_raw.get("strategy"),
+        )
+        return {
+            "mode": "transfer-demo",
+            "intake": {
+                "total": intake_summary.total_received,
+                "accepted": len(intake_summary.accepted),
+                "quarantined": len(intake_summary.quarantined),
+            },
+            "aborts_recorded": len(abort_records),
+            "aborts": abort_records,
+            "reservation": result.to_dict(),
+        }
 
     def evaluate_queries(self, eval_inputs: list[QueryEvalInput]) -> BatchEvalSummary:
         return self.metrics_service.evaluate_batch(eval_inputs)
